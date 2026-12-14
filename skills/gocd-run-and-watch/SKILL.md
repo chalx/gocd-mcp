@@ -1,7 +1,7 @@
 ---
 name: "gocd-run-and-watch"
-description: "Trigger a GoCD pipeline, rerun failed jobs or run a stage through the GoCD MCP tools, then follow the run to its final state. Also pause/unpause/unlock a pipeline or cancel a running stage. Use when the user asks to start, trigger, schedule, run or rerun something in GoCD: \"pornește pipeline-ul\", \"dă un build\", \"rerun la joburile picate\", \"run pipeline X and tell me if it passes\", \"anulează stage-ul\", \"pune pipeline-ul pe pauză\"."
-version: 2
+description: "Trigger a GoCD pipeline, rerun failed jobs or run a stage through the GoCD MCP tools, then follow the run to its final state. Also pause/unpause/unlock a pipeline or cancel a running stage. Use when the user asks to start, trigger, schedule, run or rerun something in GoCD: \"run pipeline X and tell me if it passes\", \"rerun the failed jobs\", \"cancel the stage\", \"pause the pipeline\", \"pornește pipeline-ul\", \"dă un build\", \"rerun la joburile picate\"."
+version: 3
 created: "2026-12-14"
 updated: "2026-12-14"
 ---
@@ -9,21 +9,22 @@ updated: "2026-12-14"
 The user wants to start a GoCD pipeline, rerun the failed jobs of a stage, or run a stage manually, usually followed by the outcome. Also covers pause, unpause, unlock and cancel stage. Requires the GoCD MCP tools (gocd_*) and a plugin that is not in read-only mode. Not for finding out why something failed (use gocd-diagnose-failure).
 
 ## Procedure
-1. Confirmă operația: spune exact ce vei porni (pipeline, stage, job-uri) și așteaptă acordul utilizatorului înainte de orice tool care modifică (schedule, rerun, run_stage, cancel, pause, unpause, unlock).
-2. Verifică starea cu `gocd_get_pipeline_status` (`pipeline_name`). Dacă `paused: true`, întreabă dacă se pornește oricum (`gocd_unpause_pipeline`) sau se renunță. Dacă `locked: true`, un alt run e în curs; oferă `gocd_unlock_pipeline` doar la cerere.
-3. Notează counter-ul curent: `gocd_get_pipeline_history` (`page_size: 1`) și ia ultimul `counter`. Run-ul nou va avea `counter + 1`.
-4. Pornește: `gocd_schedule_pipeline` (`pipeline_name`, opțional `environment_variables`, `materials`); pentru rerun `gocd_rerun_failed_jobs` (`pipeline_name`, `pipeline_counter`, `stage_name`, `stage_counter`, opțional `jobs`); pentru stage manual `gocd_run_stage` (`pipeline_name`, `pipeline_counter`, `stage_name`). Răspunsul `accepted` (202) înseamnă doar că a fost programat, nu că a trecut.
-5. Urmărește rezultatul la interval de circa 30 de secunde (de exemplu `sleep 30` între apeluri): `gocd_get_pipeline_history` (`page_size: 1`) pentru noul counter și statusul stage-urilor, sau `gocd_get_stage_history` pentru stage-ul rerunat (prima intrare e counter-ul cel mai nou și are `rerun_of_counter`). Alternativ, evenimente live: `gocd_list_recent_events` (`type: stage-status`, `pipeline: <nume>`).
-6. Oprește urmărirea la stare finală (`Passed`, `Failed`, `Cancelled`) sau după circa 20 de minute. Raportează starea și counter-ele; dacă a picat, treci la skill-ul gocd-diagnose-failure.
+1. Confirm the operation: state exactly what you will start (pipeline, stage, jobs) and wait for the user's approval before any tool that changes something (schedule, rerun, run_stage, cancel, pause, unpause, unlock).
+2. Check the state with `gocd_get_pipeline_status` (`pipeline_name`). If `paused: true`, ask whether to unpause it first (`gocd_unpause_pipeline`) or stop. If `locked: true`, another run is in progress; offer `gocd_unlock_pipeline` only on request.
+3. Record the current counter: call `gocd_get_pipeline_history` (`page_size: 1`) and take the latest `counter`. The new run will get `counter + 1`.
+4. Start it: `gocd_schedule_pipeline` (`pipeline_name`, optional `environment_variables`, `materials`); for a rerun `gocd_rerun_failed_jobs` (`pipeline_name`, `pipeline_counter`, `stage_name`, `stage_counter`, optional `jobs`); for a manual stage `gocd_run_stage` (`pipeline_name`, `pipeline_counter`, `stage_name`). An `accepted` (202) answer only means it was scheduled, not that it passed.
+5. Follow the result about every 30 seconds (for example `sleep 30` between calls): `gocd_get_pipeline_history` (`page_size: 1`) for the new counter and its stage statuses, or `gocd_get_stage_history` for a rerun stage (the first entry is the newest counter and carries `rerun_of_counter`). For live updates use `gocd_list_recent_events` (`type: stage-status`, `pipeline: <name>`).
+6. Stop at a final state (`Passed`, `Failed`, `Cancelled`) or after about 20 minutes. Report the state and the counters; if it failed, continue with the skill gocd-diagnose-failure.
 
 ## Pitfalls
-- Nu face polling strâns: fiecare apel lovește API-ul GoCD. 30 de secunde e suficient pentru majoritatea stage-urilor.
-- Nu confunda pipeline counter cu stage counter: un rerun nu schimbă pipeline counter-ul, creează un stage counter nou (`rerun_of_counter`).
-- Nu porni de două ori același pipeline cât un run e în desfășurare: GoCD poate refuza (pipeline locked) sau crea coadă.
-- Rerun-ul ascunde flakiness: dacă același job a picat și a trecut în istoric (`gocd_get_job_history`), spune asta în raport.
-- În modul read-only al pluginului tool-urile de scriere sunt ascunse și blocate. Nu căuta ocolișuri: cere schimbarea setării `read_only` în GoCD Admin, Plugins, Settings.
-- După un restart de GoCD, buffer-ul de evenimente (`gocd_list_recent_events`, resursele `gocd://events/*`) e gol. Folosește tool-urile de istoric.
-- Cancel și pause se aplică imediat și afectează alți utilizatori: confirmă de fiecare dată, chiar dacă utilizatorul a mai aprobat o operație anterior în conversație.
+- Do not poll tightly: every call hits the GoCD API. 30 seconds is enough for most stages.
+- Do not confuse pipeline counter with stage counter: a rerun keeps the pipeline counter and creates a new stage counter (`rerun_of_counter`).
+- Do not start the same pipeline twice while a run is in progress: GoCD may refuse (pipeline locked) or queue the run.
+- A rerun hides flakiness: if the same job has both failed and passed in history (`gocd_get_job_history`), say so in the report.
+- In the plugin's read-only mode the write tools are hidden and blocked. Do not look for workarounds: ask for the `read_only` setting to be changed in GoCD Admin, Plugins, Settings.
+- After a GoCD restart the event buffer (`gocd_list_recent_events`, resources `gocd://events/*`) is empty. Use the history tools.
+- Cancel and pause apply immediately and affect other users: confirm every time, even when the user approved an earlier operation in the same conversation.
+
 ## Verification
-1. Înainte de operație, utilizatorul a confirmat explicit ce se pornește.
-2. După operație, `gocd_get_pipeline_history` arată noul run (sau `gocd_get_stage_history` noul stage counter) cu o stare finală raportată.
+1. Before the operation, the user explicitly confirmed what gets started.
+2. After the operation, `gocd_get_pipeline_history` shows the new run (or `gocd_get_stage_history` the new stage counter) with a final state that was reported.

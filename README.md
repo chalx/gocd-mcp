@@ -224,7 +224,7 @@ curl -X POST http://127.0.0.1:8155/mcp \
 
 ## Agent Skills
 
-`skills/` holds four procedural skills for the Pi coding agent. Pi exposes only MCP tools and resources (not MCP prompts), so the step-by-step procedures live in skills. Each `description` carries Romanian and English trigger phrases so the skill loads in either language.
+`skills/` holds four procedural skills for the Pi coding agent. Pi exposes only MCP tools and resources (not MCP prompts), so the step-by-step procedures live in skills. The skill bodies are written in English; each `description` carries the trigger phrases in English plus a few Romanian ones, so the skill loads for users of either language.
 
 | Skill | Use it when | Main tools |
 | --- | --- | --- |
