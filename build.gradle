@@ -1,0 +1,72 @@
+plugins {
+    id 'java'
+}
+
+group = 'io.gocd.mcp'
+version = '1.0.0'
+
+ext.pluginDesc = [
+        id             : 'io.gocd.mcp.plugin',
+        version        : project.version.toString(),
+        goCdApiVersion : '25.2.0',
+        targetGoVersion: '23.1.0',
+        name           : 'GoCD MCP Server Plugin',
+        description    : 'Exposes GoCD pipelines, stages, jobs, logs, agents, and real-time build notifications via an embedded Model Context Protocol (MCP) Streamable HTTP server.',
+        vendorName     : 'Alexandru Chelariu',
+        vendorUrl      : 'https://github.com/chalx/gocd-mcp'
+]
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    compileOnly "cd.go.plugin:go-plugin-api:${pluginDesc.goCdApiVersion}"
+    implementation 'com.google.code.gson:gson:2.11.0'
+
+    testImplementation "cd.go.plugin:go-plugin-api:${pluginDesc.goCdApiVersion}"
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+processResources {
+    from('src/main/resource-templates') {
+        filesMatching(['plugin.xml', 'plugin.properties']) {
+            expand(pluginDesc)
+        }
+    }
+}
+
+jar {
+    archiveBaseName.set('gocd-mcp-plugin')
+    from(configurations.runtimeClasspath) {
+        into 'lib/'
+    }
+    manifest {
+        attributes(
+                'Implementation-Title': pluginDesc.name,
+                'Implementation-Version': project.version,
+                'Implementation-Vendor': pluginDesc.vendorName,
+                'GoCD-Plugin-Id': pluginDesc.id
+        )
+    }
+}
+
+test {
+    useJUnitPlatform()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}

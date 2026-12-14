@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="gocd-mcp-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4A154B"/>
+      <stop offset="52%" stop-color="#7E22CE"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="gocd-mcp-visor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#gocd-mcp-bg)"/>
+  <!-- Antenna stem + GoCD green build-passed beacon -->
+  <line x1="128" y1="56" x2="128" y2="86" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="128" cy="46" r="18" fill="#4ADE80" stroke="#FFFFFF" stroke-width="7"/>
+  <circle cx="123" cy="41" r="4" fill="#FFFFFF" opacity="0.75"/>
+  <!-- Side MCP connector ears -->
+  <rect x="34" y="124" width="24" height="44" rx="11" fill="#38BDF8" stroke="#FFFFFF" stroke-width="6"/>
+  <rect x="198" y="124" width="24" height="44" rx="11" fill="#38BDF8" stroke="#FFFFFF" stroke-width="6"/>
+  <!-- Subtle grounding shadow -->
+  <rect x="54" y="90" width="148" height="124" rx="34" fill="#0F172A" opacity="0.22"/>
+  <!-- Robot head -->
+  <rect x="54" y="84" width="148" height="124" rx="34" fill="#FFFFFF"/>
+  <!-- Dark visor screen -->
+  <rect x="72" y="106" width="112" height="62" rx="20" fill="url(#gocd-mcp-visor)"/>
+  <!-- Glowing cyan eyes with catchlights -->
+  <circle cx="104" cy="137" r="14" fill="#38BDF8"/>
+  <circle cx="152" cy="137" r="14" fill="#38BDF8"/>
+  <circle cx="108" cy="132" r="4.5" fill="#FFFFFF"/>
+  <circle cx="156" cy="132" r="4.5" fill="#FFFFFF"/>
+  <!-- Friendly smile -->
+  <path d="M104 186 Q128 198 152 186" fill="none" stroke="#6D28D9" stroke-width="10" stroke-linecap="round"/>
+</svg>
