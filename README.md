@@ -222,6 +222,34 @@ curl -X POST http://127.0.0.1:8155/mcp \
 
 ---
 
+## Agent Skills
+
+`skills/` holds four procedural skills for the Pi coding agent. Pi exposes only MCP tools and resources (not MCP prompts), so the step-by-step procedures live in skills. Each `description` carries Romanian and English trigger phrases so the skill loads in either language.
+
+| Skill | Use it when | Main tools |
+| --- | --- | --- |
+| `gocd-diagnose-failure` | A pipeline/build is red and the user wants the cause (failing job, log error, suspect commit). | `gocd_list_pipelines` → `gocd_get_pipeline_instance` → `gocd_get_stage_instance` → `gocd_get_job_console_log` → `gocd_compare_pipelines` |
+| `gocd-run-and-watch` | Start a pipeline, rerun failed jobs or run a stage, then follow it to the final state. Also pause/unpause/unlock/cancel. | `gocd_get_pipeline_status` → `gocd_schedule_pipeline` / `gocd_rerun_failed_jobs` → `gocd_get_pipeline_history`, `gocd_list_recent_events` |
+| `gocd-health-report` | Quick operational overview: failing pipelines, lost/missing/disabled agents, server health messages, recent events. | `gocd_server_info`, `gocd_list_pipelines(only_failing)`, `gocd_list_agents`, `gocd_list_recent_events` |
+| `gocd-mcp-plugin-ops` | Install/upgrade the plugin, configure Nginx, or debug 502 / 401 / connection reset on port 8155. | build, `plugins/external`, plugin settings, `curl /health`, `initialize` smoke test |
+
+### Set up
+
+```bash
+# 1. Register the GoCD MCP server in Pi. Keep the token in an env var, never in chat.
+export GOCD_MCP_TOKEN='<mcp_auth_token from GoCD Admin -> Plugins -> Settings>'
+pi mcp add gocd --url https://gocd.example.com/mcp --bearer-token-env-var GOCD_MCP_TOKEN
+
+# 2. Install the skills into Pi's global skills directory (available in every project)
+./scripts/install-skills.sh
+```
+
+The repository copy under `skills/` is the source of truth. After editing a `SKILL.md`, run `./scripts/install-skills.sh` again (set `PI_SKILLS_DIR` to install somewhere other than `~/.pi/agent/pi-hermes-memory/skills`).
+
+Mutating tools (`schedule`, `rerun`, `run_stage`, `cancel`, `pause`, `unpause`, `update_agent`) always require an explicit confirmation in the conversation; the skills enforce it.
+
+---
+
 ## Exposed MCP Capabilities
 
 ### Read-Only Tools (18)
@@ -272,3 +300,15 @@ curl -X POST http://127.0.0.1:8155/mcp \
 
 - `diagnose_failed_stage` — Step-by-step workflow to diagnose a failing pipeline stage from instance metadata, console logs, and commit diffs.
 - `pipeline_health_overview` — Operational report across server health, failing pipelines, agents, and live events.
+
+---
+
+## License
+
+Distributed under the **Apache License, Version 2.0** — the same license as [GoCD](https://github.com/gocd/gocd/blob/master/LICENSE) itself. See [LICENSE](LICENSE) for the full text.
+
+Copyright 2026 Alexandru Chelariu
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
+The dependencies bundled in the plugin JAR — [`gson`](https://github.com/google/gson/blob/main/LICENSE) and its transitive dependency `error_prone_annotations` — are also Apache-2.0-licensed. `go-plugin-api` is Apache-2.0 as well and is provided by the GoCD Server at runtime (not bundled).
