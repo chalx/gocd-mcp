@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -223,6 +224,8 @@ public final class EventStore {
     }
 
     public static final class RecordedEvent {
+        // Keep the global ordering sequence internal so gaps cannot reveal other users' activity.
+        private final String publicId = UUID.randomUUID().toString();
         public final long id;
         public final String type;
         public final String receivedAt;
@@ -263,7 +266,7 @@ public final class EventStore {
 
         public JsonObject toJson(boolean includePayload) {
             JsonObject obj = new JsonObject();
-            obj.addProperty("id", id);
+            obj.addProperty("id", publicId);
             obj.addProperty("type", type);
             obj.addProperty("received_at", receivedAt);
             if (pipelineName != null) obj.addProperty("pipeline", pipelineName);

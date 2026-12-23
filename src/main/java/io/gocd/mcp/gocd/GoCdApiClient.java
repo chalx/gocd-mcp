@@ -9,6 +9,8 @@ import java.util.List;
  * Typed client for the GoCD Server REST API.
  */
 public interface GoCdApiClient {
+    String currentLogin(GoCdAuth auth) throws GoCdApiException;
+
     JsonElement getVersion(GoCdAuth auth) throws GoCdApiException;
 
     JsonElement getServerHealth(GoCdAuth auth) throws GoCdApiException;

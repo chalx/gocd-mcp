@@ -37,16 +37,37 @@ public final class HttpGoCdApiClient implements GoCdApiClient {
     private final HttpClient httpClient;
 
     public HttpGoCdApiClient(String baseUrl, int timeoutSeconds) {
+        this(baseUrl, timeoutSeconds, HttpClient.Redirect.NORMAL);
+    }
+
+    public HttpGoCdApiClient(String baseUrl, int timeoutSeconds, HttpClient.Redirect redirects) {
         this.baseUrl = normalizeGoBaseUrl(baseUrl);
         this.requestTimeout = Duration.ofSeconds(Math.max(5, timeoutSeconds));
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(Math.min(10, Math.max(3, timeoutSeconds))))
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                .followRedirects(redirects)
                 .build();
     }
 
     public String getBaseUrl() {
         return baseUrl;
+    }
+
+    @Override
+    public String currentLogin(GoCdAuth auth) throws GoCdApiException {
+        String path = "/api/current_user";
+        JsonElement profile = sendJson("GET", path, ACCEPT_V1, null, false, auth);
+        if (profile.isJsonObject()) {
+            JsonElement name = profile.getAsJsonObject().get("login_name");
+            JsonElement enabled = profile.getAsJsonObject().get("enabled");
+            if (name != null && name.isJsonPrimitive() && name.getAsJsonPrimitive().isString()
+                    && !name.getAsString().isBlank() && !"anonymous".equalsIgnoreCase(name.getAsString().trim())
+                    && enabled != null && enabled.isJsonPrimitive() && enabled.getAsJsonPrimitive().isBoolean()) {
+                if (enabled.getAsBoolean()) return name.getAsString();
+                throw new GoCdApiException(403, "GET", path, "");
+            }
+        }
+        throw new GoCdApiException(502, "GET", path, "Invalid GoCD profile response");
     }
 
     @Override

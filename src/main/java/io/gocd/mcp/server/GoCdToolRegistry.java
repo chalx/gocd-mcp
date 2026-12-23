@@ -63,8 +63,6 @@ public final class GoCdToolRegistry {
                     out.addProperty("plugin_version", ctx.pluginVersion);
                     out.addProperty("read_only_mode", ctx.settings.isReadOnly());
                     out.addProperty("effective_gocd_url", ctx.settings.resolveEffectiveGoCdUrl(ctx.serverInfo));
-                    out.addProperty("buffered_stage_events", ctx.eventStore.stageEventCount());
-                    out.addProperty("buffered_agent_events", ctx.eventStore.agentEventCount());
 
                     JsonObject info = new JsonObject();
                     if (ctx.serverInfo != null) {
@@ -111,7 +109,7 @@ public final class GoCdToolRegistry {
                     int limit = clamp(optInt(args, "limit", 25), 1, 200);
                     boolean includePayload = optBool(args, "include_payload", false);
 
-                    List<EventStore.RecordedEvent> events = ctx.eventStore.getRecentEvents(
+                    List<EventStore.RecordedEvent> events = EventAccess.recent(ctx,
                             "all".equalsIgnoreCase(type) ? null : type,
                             pipeline,
                             state,
@@ -120,7 +118,6 @@ public final class GoCdToolRegistry {
 
                     JsonObject out = new JsonObject();
                     out.addProperty("count", events.size());
-                    out.addProperty("total_buffered", ctx.eventStore.totalBufferedCount());
                     JsonArray arr = new JsonArray();
                     for (EventStore.RecordedEvent e : events) {
                         arr.add(e.toJson(includePayload));

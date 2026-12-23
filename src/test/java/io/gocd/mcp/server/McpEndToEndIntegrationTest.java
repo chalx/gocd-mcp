@@ -47,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class McpEndToEndIntegrationTest {
     private static final Gson GSON = new Gson();
     private static final String MCP_SECRET = "mcp-top-secret";
+    private final CompletableFuture<Void> limitedAgentCheck = new CompletableFuture<>();
     private static final String DEFAULT_PAT = "default-gocd-pat";
 
     private HttpServer mockGoCd;
@@ -382,6 +383,194 @@ class McpEndToEndIntegrationTest {
         assertEquals(200, postMcp(null, "user-pat", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}").statusCode());
     }
 
+    private void emit(String type, String payload) throws Exception {
+        DefaultGoPluginApiRequest request = new DefaultGoPluginApiRequest("notification", "4.0", type);
+        request.setRequestBody(payload);
+        assertEquals(200, plugin.handle(request).responseCode());
+    }
+
+    @Test
+    void filtersBeforeLimitingAndUsesTheCurrentPatForToolsAndResources() throws Exception {
+        emit("stage-status", """
+                {"pipeline":{"name":"checkout-service"}}""");
+        emit("agent-status", """
+                {"uuid":"visible-agent"}""");
+        emit("agent-status", """
+                {"uuid":"hidden-agent"}""");
+        emit("stage-status", """
+                {"pipeline":{"name":"hidden-pipeline"}}""");
+        emit("stage-status", "{}");
+        String tool = """
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gocd_list_recent_events",
+                "arguments":{"limit":2,"include_payload":true}}}""";
+        String result = extractToolText(postMcpJson(null, null, tool));
+        assertTrue(result.contains("checkout-service"), result);
+        assertTrue(result.contains("visible-agent"));
+        assertFalse(result.contains("hidden"));
+        assertFalse(result.contains("total_buffered"));
+
+        String limited = extractToolText(postMcpJson(null, "limited", tool));
+        assertTrue(limited.contains("checkout-service"), limited);
+        assertFalse(limited.contains("agent-status"));
+        assertFalse(limited.contains("hidden"));
+        for (String resource : new String[]{"stages", "agents"}) {
+            String read = """
+                    {"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"gocd://events/%s"}}""".formatted(resource);
+            String data = postMcpJson(null, null, read).getAsJsonObject("result").toString();
+            assertTrue(data.contains(resource.equals("stages") ? "checkout-service" : "visible-agent"));
+            assertFalse(data.contains("hidden"));
+            assertTrue(postMcpJson(null, "revoked", read).has("error"));
+        }
+        changeSettings(Map.of("bind_port", "0", "mcp_auth_token", MCP_SECRET));
+        assertTrue(postMcpJson(null, null, tool).getAsJsonObject("result").get("isError").getAsBoolean());
+        assertTrue(postMcpJson(null, null, """
+                {"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"gocd://events/stages"}}""").has("error"));
+    }
+
+    @Test
+    void checksStreamPatAndClosesStreamsAndSessionsOnTokenRotation() throws Exception {
+        String id = postMcp(null, null, """
+                {"jsonrpc":"2.0","id":1,"method":"initialize"}""")
+                .headers().firstValue(McpHttpServer.HEADER_MCP_SESSION_ID).orElseThrow();
+        for (String resource : new String[]{"agents", "stages"}) {
+            assertTrue(postMcpJson(id, null, """
+                    {"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"gocd://events/%s"}}"""
+                    .formatted(resource)).has("result"));
+        }
+        HttpRequest request = HttpRequest.newBuilder(URI.create(mcpBaseUrl))
+                .header("Authorization", "Bearer " + MCP_SECRET)
+                .header("X-GoCD-Token", "limited")
+                .header("Accept", "text/event-stream")
+                .header(McpHttpServer.HEADER_MCP_SESSION_ID, id).GET().build();
+        try (InputStream stream = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream()).body();
+             BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            assertEquals(": connected", reader.readLine());
+            emit("agent-status", """
+                    {"uuid":"visible-agent"}""");
+            limitedAgentCheck.get(5, TimeUnit.SECONDS);
+            emit("stage-status", """
+                    {"pipeline":{"name":"checkout-service"}}""");
+            CompletableFuture<String> first = CompletableFuture.supplyAsync(() ->
+                    reader.lines().filter(line -> line.startsWith("data:")).findFirst().orElseThrow());
+            assertTrue(first.get(5, TimeUnit.SECONDS).contains("events/stages"));
+            changeSettings(Map.of("bind_port", "0", "mcp_auth_token", "new-secret",
+                    "gocd_api_token", DEFAULT_PAT, "gocd_server_url", "http://127.0.0.1:" + mockGoCd.getAddress().getPort() + "/go"));
+            assertFalse(CompletableFuture.supplyAsync(() -> reader.lines().anyMatch(line -> line.startsWith("data:")))
+                    .get(5, TimeUnit.SECONDS));
+        }
+        String ping = """
+                {"jsonrpc":"2.0","id":3,"method":"ping"}""";
+        assertEquals(401, postMcp(id, null, ping).statusCode());
+        HttpRequest fresh = HttpRequest.newBuilder(URI.create(mcpBaseUrl))
+                .header("Authorization", "Bearer new-secret").header(McpHttpServer.HEADER_MCP_SESSION_ID, id)
+                .POST(HttpRequest.BodyPublishers.ofString(ping)).build();
+        assertEquals(404, httpClient.send(fresh, HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
+
+    @Test
+    void externalBindRequiresMcpSecretEvenWithoutStoredPat() throws Exception {
+        Map<String, String> values = new LinkedHashMap<>(Map.of("bind_host", "0.0.0.0",
+                "bind_port", "8155", "endpoint_path", "/mcp"));
+        com.sun.net.httpserver.Headers headers = new com.sun.net.httpserver.Headers();
+        headers.set("Authorization", "Bearer user-pat");
+        assertEquals("mcp_auth_token", PluginSettings.validate(values).get(0).get("key"));
+        assertFalse(McpHttpServer.isAuthorizedForMcp(headers, PluginSettings.fromMap(values)));
+        changeSettings(values);
+        assertFalse(plugin.getRuntime().isRunning());
+        values.put("mcp_auth_token", MCP_SECRET);
+        assertTrue(PluginSettings.validate(values).isEmpty());
+        assertFalse(McpHttpServer.isAuthorizedForMcp(headers, PluginSettings.fromMap(values)));
+        headers.set("Authorization", "Bearer " + MCP_SECRET);
+        assertTrue(McpHttpServer.isAuthorizedForMcp(headers, PluginSettings.fromMap(values)));
+    }
+
+    private final AtomicReference<String> revokedPat = new AtomicReference<>();
+
+    private void directMode() throws Exception {
+        changeSettings(Map.of("bind_port", "0", "auth_mode", "gocd_pat", "allow_token_passthrough", "false",
+                "gocd_server_url", "http://127.0.0.1:" + mockGoCd.getAddress().getPort() + "/go"));
+    }
+
+    private HttpRequest.Builder directRequest(String token, String sessionId) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(mcpBaseUrl))
+                .timeout(Duration.ofSeconds(5)).header("Accept", "text/event-stream, application/json")
+                .header("Content-Type", "application/json");
+        if (token != null) builder.header("Authorization", "Bearer " + token);
+        if (sessionId != null) builder.header(McpHttpServer.HEADER_MCP_SESSION_ID, sessionId);
+        return builder;
+    }
+
+    private HttpResponse<String> directPost(String token, String sessionId, String method) throws IOException, InterruptedException {
+        String body = """
+                {"jsonrpc":"2.0","id":1,"method":"%s","params":{"uri":"gocd://events/stages","name":"gocd_list_pipelines"}}"""
+                .formatted(method);
+        return httpClient.send(directRequest(token, sessionId).POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void directPatRequiresEnabledUserAndRejectsFallbackCredentials() throws Exception {
+        directMode();
+        assertEquals(401, directPost(null, null, "initialize").statusCode());
+        assertEquals(401, directPost("invalid", null, "ping").statusCode());
+        assertEquals(403, directPost("disabled", null, "ping").statusCode());
+        for (String token : new String[]{"outage", "malformed", "anonymous", "redirect"}) {
+            HttpResponse<String> response = directPost(token, null, "initialize");
+            assertEquals(503, response.statusCode(), token);
+            assertFalse(response.body().contains("private-error"));
+        }
+        for (String header : new String[]{"X-GoCD-Token", "X-MCP-Token"}) {
+            HttpRequest ambiguous = directRequest("alice", null).header(header, "bob").GET().build();
+            assertEquals(401, httpClient.send(ambiguous, HttpResponse.BodyHandlers.ofString()).statusCode());
+        }
+        assertEquals(200, directPost("alice", null, "tools/call").statusCode());
+        assertEquals("bearer alice", lastGoCdAuthHeader.get());
+    }
+
+    @Test
+    void directPatBindsSessionToLoginAndRechecksOpenStreams() throws Exception {
+        directMode();
+        String id = directPost("alice", null, "initialize").headers()
+                .firstValue(McpHttpServer.HEADER_MCP_SESSION_ID).orElseThrow();
+        assertEquals(404, directPost("bob", id, "ping").statusCode());
+        assertEquals(400, httpClient.send(directRequest("bob", id).GET().build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertEquals(404, httpClient.send(directRequest("bob", id).DELETE().build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertEquals(200, directPost("alice", id, "resources/subscribe").statusCode());
+        try (InputStream stream = httpClient.send(directRequest("alice", id).GET().build(),
+                HttpResponse.BodyHandlers.ofInputStream()).body();
+             BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            assertEquals(": connected", reader.readLine());
+            revokedPat.set("bearer alice");
+            emit("stage-status", """
+                    {"pipeline":{"name":"checkout-service"}}""");
+            assertFalse(CompletableFuture.supplyAsync(() -> reader.lines().anyMatch(line -> line.startsWith("data:")))
+                    .get(5, TimeUnit.SECONDS));
+            assertEquals(401, directPost("alice", id, "ping").statusCode());
+            assertEquals(401, httpClient.send(directRequest("alice", id).DELETE().build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+        }
+    }
+
+    @Test
+    void directModeWorksWithoutSharedSecretAndRejectsInconsistentSettings() throws Exception {
+        Map<String, String> settings = new LinkedHashMap<>(Map.of("auth_mode", "gocd_pat",
+                "bind_host", "0.0.0.0", "bind_port", "8155", "endpoint_path", "/mcp"));
+        assertTrue(PluginSettings.validate(settings).isEmpty());
+        assertFalse(PluginSettings.fromMap(settings).isMissingRequiredAuthToken());
+        settings.put("bind_host", "127.0.0.1");
+        for (String key : new String[]{"mcp_auth_token", "gocd_api_token"}) {
+            settings.put(key, "old-secret");
+            assertEquals(key, PluginSettings.validate(settings).get(0).get("key"));
+            changeSettings(settings);
+            assertFalse(plugin.getRuntime().isRunning());
+            settings.remove(key);
+        }
+        settings.put("auth_mode", "unknown");
+        assertFalse(PluginSettings.validate(settings).isEmpty());
+        changeSettings(settings);
+        assertFalse(plugin.getRuntime().isRunning());
+    }
+
     private void changeSettings(Map<String, String> settings) throws Exception {
         DefaultGoPluginApiRequest request = new DefaultGoPluginApiRequest(
                 "notification", "4.0", GoCdMcpPlugin.REQUEST_PLUGIN_SETTINGS_CHANGED
@@ -441,6 +630,41 @@ class McpEndToEndIntegrationTest {
         lastGoCdAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
         String path = exchange.getRequestURI().getPath();
 
+        String auth = exchange.getRequestHeaders().getFirst("Authorization");
+        if (path.equals("/go/api/current_user")) {
+            assertEquals("application/vnd.go.cd.v1+json", exchange.getRequestHeaders().getFirst("Accept"));
+            if (auth == null || auth.equals(revokedPat.get())) {
+                respond(exchange, 401, "application/json", "{}");
+                return;
+            }
+            switch (auth) {
+                case "bearer alice", "bearer bob", "bearer disabled", "bearer anonymous" ->
+                        respond(exchange, 200, "application/json", """
+                                {"login_name":"%s","enabled":%s}""".formatted(auth.substring(7), !auth.endsWith("disabled")));
+                case "bearer outage" -> respond(exchange, 500, "text/plain", "private-error");
+                case "bearer malformed" -> respond(exchange, 200, "text/html", "<html>private-error</html>");
+                case "bearer redirect" -> {
+                    exchange.getResponseHeaders().set("Location", "/go/api/dashboard");
+                    respond(exchange, 302, "text/plain", "");
+                }
+                default -> respond(exchange, 401, "application/json", "{}");
+            }
+            return;
+        }
+        if ("bearer revoked".equalsIgnoreCase(auth)) {
+            respond(exchange, 401, "application/json", "{}");
+            return;
+        }
+        if (path.equals("/go/api/agents")) {
+            if ("bearer limited".equalsIgnoreCase(auth)) {
+                respond(exchange, 403, "application/json", "{}");
+                limitedAgentCheck.complete(null);
+            } else {
+                respond(exchange, 200, "application/json", """
+                        {"_embedded":{"agents":[{"uuid":"visible-agent"}]}}""");
+            }
+            return;
+        }
         if (path.equals("/go/api/dashboard")) {
             respond(exchange, 200, "application/json", """
                     {

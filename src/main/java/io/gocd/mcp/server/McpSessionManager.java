@@ -6,12 +6,14 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Tracks MCP Streamable HTTP sessions, resource subscriptions, and active SSE streams.
@@ -20,33 +22,31 @@ public final class McpSessionManager {
     private static final long SESSION_TTL_MILLIS = 60L * 60L * 1000L; // 60 minutes
 
     private final Map<String, McpSession> sessions = new ConcurrentHashMap<>();
-    private final AtomicLong sseEventId = new AtomicLong(0);
 
-    public McpSession createSession(String protocolVersion) {
+    public McpSession createSession(String protocolVersion, String owner) {
         evictExpired();
         String id = UUID.randomUUID().toString();
-        McpSession session = new McpSession(id, protocolVersion);
+        McpSession session = new McpSession(id, protocolVersion, owner);
         sessions.put(id, session);
         return session;
     }
 
-    public McpSession getSession(String sessionId) {
+    public McpSession getSession(String sessionId, String owner) {
         if (sessionId == null || sessionId.isBlank()) {
             return null;
         }
         McpSession session = sessions.get(sessionId);
-        if (session != null) {
-            session.touch();
-        }
+        if (session == null || !Objects.equals(owner, session.owner)) return null;
+        session.touch();
         return session;
     }
 
-    public boolean removeSession(String sessionId) {
+    public boolean removeSession(String sessionId, String owner) {
         if (sessionId == null || sessionId.isBlank()) {
             return false;
         }
-        McpSession removed = sessions.remove(sessionId);
-        if (removed != null) {
+        McpSession removed = getSession(sessionId, owner);
+        if (removed != null && sessions.remove(sessionId, removed)) {
             removed.closeStreams();
             return true;
         }
@@ -58,16 +58,13 @@ public final class McpSessionManager {
         return sessions.size();
     }
 
-    public void notifyResourceUpdated(String resourceUri) {
-        JsonObject params = new JsonObject();
-        params.addProperty("uri", resourceUri);
-        JsonObject notification = McpProtocol.notification("notifications/resources/updated", params);
-        String json = McpProtocol.COMPACT_GSON.toJson(notification);
-        long eventId = sseEventId.incrementAndGet();
-
+    public void notifyResourceUpdated(String uri, String subject) {
+        if (subject == null || subject.isBlank()) return;
         for (McpSession session : sessions.values()) {
-            if (session.isSubscribed(resourceUri)) {
-                session.sendSseEvent(eventId, json);
+            if (session.isSubscribed(uri)) {
+                for (SseChannel channel : session.streams) {
+                    channel.enqueue(uri, subject);
+                }
             }
         }
     }
@@ -99,6 +96,7 @@ public final class McpSessionManager {
 
     public static final class McpSession {
         private final String id;
+        private final String owner;
         private final String protocolVersion;
         private final Instant createdAt;
         private volatile long lastAccessedMillis;
@@ -106,7 +104,8 @@ public final class McpSessionManager {
         private final Set<String> subscriptions = ConcurrentHashMap.newKeySet();
         private final CopyOnWriteArrayList<SseChannel> streams = new CopyOnWriteArrayList<>();
 
-        public McpSession(String id, String protocolVersion) {
+        private McpSession(String id, String protocolVersion, String owner) {
+            this.owner = owner;
             this.id = id;
             this.protocolVersion = protocolVersion;
             this.createdAt = Instant.now();
@@ -158,9 +157,12 @@ public final class McpSessionManager {
             return subscriptions.contains(uri);
         }
 
-        public SseChannel attachStream(OutputStream outputStream) {
+        private boolean closed;
+
+        public synchronized SseChannel attachStream(OutputStream outputStream) {
             SseChannel channel = new SseChannel(outputStream);
-            streams.add(channel);
+            if (closed) channel.close();
+            else streams.add(channel);
             touch();
             return channel;
         }
@@ -174,16 +176,6 @@ public final class McpSessionManager {
             return !streams.isEmpty();
         }
 
-        public void sendSseEvent(long eventId, String jsonData) {
-            String frame = "id: " + eventId + "\nevent: message\ndata: " + jsonData + "\n\n";
-            for (SseChannel ch : streams) {
-                if (!ch.write(frame)) {
-                    streams.remove(ch);
-                    ch.close();
-                }
-            }
-        }
-
         public void sendSseComment(String comment) {
             String frame = ": " + comment + "\n\n";
             for (SseChannel ch : streams) {
@@ -194,7 +186,8 @@ public final class McpSessionManager {
             }
         }
 
-        public void closeStreams() {
+        public synchronized void closeStreams() {
+            closed = true;
             for (SseChannel ch : streams) {
                 ch.close();
             }
@@ -205,6 +198,33 @@ public final class McpSessionManager {
     public static final class SseChannel {
         private final OutputStream out;
         private volatile boolean open = true;
+        private long eventId;
+        // Only identifiers are queued. GoCD callbacks never perform network I/O.
+        private final Map<String, Set<String>> pending = new HashMap<>();
+
+        private void enqueue(String uri, String subject) {
+            synchronized (pending) {
+                Set<String> subjects = pending.computeIfAbsent(uri, ignored -> new HashSet<>());
+                if (subjects.size() < 1024) subjects.add(subject);
+            }
+        }
+
+        Map<String, Set<String>> drainUpdates() {
+            synchronized (pending) {
+                if (pending.isEmpty()) return Map.of();
+                Map<String, Set<String>> batch = Map.copyOf(pending);
+                pending.clear();
+                return batch;
+            }
+        }
+
+        void sendUpdate(String uri) {
+            JsonObject params = new JsonObject();
+            params.addProperty("uri", uri);
+            String json = McpProtocol.COMPACT_GSON.toJson(
+                    McpProtocol.notification("notifications/resources/updated", params));
+            write("id: " + (++eventId) + "\nevent: message\ndata: " + json + "\n\n");
+        }
 
         public SseChannel(OutputStream out) {
             this.out = out;

@@ -10,6 +10,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.gocd.mcp.gocd.GoCdApiClient;
 import io.gocd.mcp.gocd.GoCdAuth;
+import io.gocd.mcp.gocd.GoCdApiException;
 import io.gocd.mcp.gocd.HttpGoCdApiClient;
 import io.gocd.mcp.plugin.EventStore;
 import io.gocd.mcp.plugin.McpRuntime;
@@ -22,15 +23,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BiFunction;
 
 /**
  * Embedded MCP Streamable HTTP server powered by the JDK's built-in {@link HttpServer}.
@@ -53,14 +57,18 @@ public final class McpHttpServer implements McpRuntime {
     private final EventStore eventStore;
     private final String pluginId;
     private final String pluginVersion;
-    private final BiFunction<String, Integer, GoCdApiClient> apiClientFactory;
-    private final McpSessionManager sessionManager = new McpSessionManager();
-    private final McpJsonRpcHandler rpcHandler;
 
+    @FunctionalInterface
+    public interface ApiClientFactory {
+        GoCdApiClient create(String url, int timeout, HttpClient.Redirect redirects);
+    }
+    private final ApiClientFactory apiClientFactory;
     private final Object lock = new Object();
-    private volatile PluginSettings settings = PluginSettings.defaults();
-    private volatile ServerInfo serverInfo = ServerInfo.empty();
-    private volatile GoCdApiClient apiClient;
+
+    // Capture credentials, API destination and session namespace together for every exchange.
+    private record RuntimeState(PluginSettings settings, ServerInfo info, GoCdApiClient api,
+                                McpSessionManager sessions, McpJsonRpcHandler handler) {}
+    private volatile RuntimeState state;
     private volatile HttpServer httpServer;
     private volatile ExecutorService workerPool;
     private volatile ScheduledExecutorService keepAlivePool;
@@ -74,59 +82,66 @@ public final class McpHttpServer implements McpRuntime {
             EventStore eventStore,
             String pluginId,
             String pluginVersion,
-            BiFunction<String, Integer, GoCdApiClient> apiClientFactory
+            ApiClientFactory apiClientFactory
     ) {
         this.eventStore = eventStore;
         this.pluginId = pluginId;
         this.pluginVersion = pluginVersion;
         this.apiClientFactory = apiClientFactory;
-        this.rpcHandler = new McpJsonRpcHandler(
-                new GoCdToolRegistry(),
-                sessionManager,
-                "gocd-mcp-plugin",
-                pluginVersion
-        );
     }
 
     @Override
     public void applyConfiguration(PluginSettings newSettings, ServerInfo newServerInfo) throws IOException {
         synchronized (lock) {
-            PluginSettings previous = this.settings;
+            RuntimeState old = state;
+            PluginSettings previous = old == null ? null : old.settings;
             boolean wasRunning = isRunning();
-
-            this.settings = newSettings;
-            this.serverInfo = newServerInfo == null ? ServerInfo.empty() : newServerInfo;
-            String effectiveUrl = newSettings.resolveEffectiveGoCdUrl(this.serverInfo);
-            this.apiClient = apiClientFactory.apply(effectiveUrl, newSettings.getRequestTimeoutSeconds());
-
-            if (!newSettings.isEnabled()) {
-                if (wasRunning) {
-                    LOG.info("MCP server disabled in plugin settings; stopping embedded HTTP server.");
-                    stopInternal();
-                }
+            if (!newSettings.isEnabled() || newSettings.hasInvalidAuthMode()
+                    || (!newSettings.isLoopbackBind() && newSettings.isMissingRequiredAuthToken())) {
+                if (wasRunning) stopInternal();
                 return;
             }
+            ServerInfo info = newServerInfo == null ? ServerInfo.empty() : newServerInfo;
+            String effectiveUrl = newSettings.resolveEffectiveGoCdUrl(info);
+            boolean restart = !wasRunning || newSettings.requiresServerRestartComparedTo(previous)
+                    || ((previous.usesDirectPat() || previous.getMcpAuthToken() != null)
+                        && !newSettings.usesDirectPat() && newSettings.getMcpAuthToken() == null
+                        && !httpServer.getAddress().getAddress().isLoopbackAddress());
+            // Never apply loopback credentials to a listener still bound to an external address.
+            if (restart && wasRunning) stopInternal();
+            boolean reset = restart
+                    || newSettings.accessPolicyChanged(previous)
+                    || !effectiveUrl.equals(previous.resolveEffectiveGoCdUrl(old.info));
+            McpSessionManager sessions = reset ? new McpSessionManager() : old.sessions;
+            McpJsonRpcHandler handler = reset
+                    ? new McpJsonRpcHandler(new GoCdToolRegistry(), sessions, "gocd-mcp-plugin", pluginVersion)
+                    : old.handler;
+            state = new RuntimeState(newSettings, info,
+                    apiClientFactory.create(effectiveUrl, newSettings.getRequestTimeoutSeconds(),
+                            newSettings.usesDirectPat() ? HttpClient.Redirect.NEVER : HttpClient.Redirect.NORMAL),
+                    sessions, handler);
+            if (reset && !restart) old.sessions.closeAll();
 
-            if (wasRunning && !newSettings.requiresServerRestartComparedTo(previous)) {
+            if (!restart) {
                 LOG.info("Hot-reloaded GoCD MCP plugin settings without restarting HTTP listener (effective GoCD URL: "
                         + effectiveUrl + ", readOnly=" + newSettings.isReadOnly() + ").");
                 return;
             }
 
-            stopInternal();
             startInternal(newSettings);
         }
     }
 
     @Override
     public void onGoCdEvent(EventStore.RecordedEvent event) {
-        if (event == null) {
+        RuntimeState current = state;
+        if (event == null || current == null) {
             return;
         }
         if (EventStore.TYPE_STAGE_STATUS.equals(event.type)) {
-            sessionManager.notifyResourceUpdated(McpJsonRpcHandler.URI_EVENTS_STAGES);
+            current.sessions.notifyResourceUpdated(McpJsonRpcHandler.URI_EVENTS_STAGES, event.pipelineName);
         } else if (EventStore.TYPE_AGENT_STATUS.equals(event.type)) {
-            sessionManager.notifyResourceUpdated(McpJsonRpcHandler.URI_EVENTS_AGENTS);
+            current.sessions.notifyResourceUpdated(McpJsonRpcHandler.URI_EVENTS_AGENTS, event.agentUuid);
         }
     }
 
@@ -149,6 +164,9 @@ public final class McpHttpServer implements McpRuntime {
 
     private void startInternal(PluginSettings cfg) throws IOException {
         InetSocketAddress bindAddress = new InetSocketAddress(cfg.getBindHost(), cfg.getBindPort());
+        if (!cfg.usesDirectPat() && cfg.getMcpAuthToken() == null && (bindAddress.isUnresolved() || !bindAddress.getAddress().isLoopbackAddress())) {
+            throw new IOException("An MCP Auth Token is required to listen on a non-loopback address.");
+        }
         HttpServer server = HttpServer.create(bindAddress, 0);
         ExecutorService workers = Executors.newCachedThreadPool(daemonThreadFactory("gocd-mcp-http-"));
         ScheduledExecutorService keepAlive = Executors.newSingleThreadScheduledExecutor(daemonThreadFactory("gocd-mcp-sse-"));
@@ -160,7 +178,7 @@ public final class McpHttpServer implements McpRuntime {
         server.setExecutor(workers);
         server.start();
 
-        keepAlive.scheduleAtFixedRate(sessionManager::broadcastKeepAlive, SSE_KEEPALIVE_SECONDS, SSE_KEEPALIVE_SECONDS, TimeUnit.SECONDS);
+        keepAlive.scheduleAtFixedRate(() -> state.sessions.broadcastKeepAlive(), SSE_KEEPALIVE_SECONDS, SSE_KEEPALIVE_SECONDS, TimeUnit.SECONDS);
 
         this.httpServer = server;
         this.workerPool = workers;
@@ -171,7 +189,7 @@ public final class McpHttpServer implements McpRuntime {
     }
 
     private void stopInternal() {
-        sessionManager.closeAll();
+        if (state != null) state.sessions.closeAll();
         if (keepAlivePool != null) {
             keepAlivePool.shutdownNow();
             keepAlivePool = null;
@@ -193,7 +211,7 @@ public final class McpHttpServer implements McpRuntime {
 
     private void handleHealthExchange(HttpExchange exchange) throws IOException {
         try {
-            addCorsHeaders(exchange, this.settings);
+            addCorsHeaders(exchange, state.settings);
             if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
                 exchange.sendResponseHeaders(204, -1);
                 return;
@@ -202,17 +220,15 @@ public final class McpHttpServer implements McpRuntime {
                 sendJson(exchange, 405, "{\"error\":\"Method Not Allowed\"}");
                 return;
             }
-            PluginSettings cfg = this.settings;
+            PluginSettings cfg = state.settings;
             JsonObject status = new JsonObject();
             status.addProperty("status", "ok");
             status.addProperty("plugin_id", pluginId);
             status.addProperty("version", pluginVersion);
             status.addProperty("endpoint", cfg.getEndpointPath());
             status.addProperty("read_only", cfg.isReadOnly());
-            status.addProperty("auth_required", cfg.getMcpAuthToken() != null || cfg.isMissingRequiredAuthToken());
-            status.addProperty("active_sessions", sessionManager.activeSessionCount());
-            status.addProperty("buffered_stage_events", eventStore.stageEventCount());
-            status.addProperty("buffered_agent_events", eventStore.agentEventCount());
+            status.addProperty("auth_required", cfg.usesDirectPat() || cfg.getMcpAuthToken() != null || cfg.isMissingRequiredAuthToken());
+            status.addProperty("active_sessions", state.sessions.activeSessionCount());
             sendJson(exchange, 200, McpProtocol.COMPACT_GSON.toJson(status));
         } finally {
             exchange.close();
@@ -221,7 +237,8 @@ public final class McpHttpServer implements McpRuntime {
 
     private void handleMcpExchange(HttpExchange exchange) throws IOException {
         String method = exchange.getRequestMethod().toUpperCase();
-        PluginSettings cfg = this.settings;
+        RuntimeState current = state;
+        PluginSettings cfg = current.settings;
         addCorsHeaders(exchange, cfg);
 
         // Only browsers send Origin. Rejecting unknown ones blocks cross-site and DNS-rebinding calls.
@@ -240,21 +257,40 @@ public final class McpHttpServer implements McpRuntime {
             return;
         }
 
-        if (!isAuthorizedForMcp(exchange.getRequestHeaders(), cfg)) {
+        Headers headers = exchange.getRequestHeaders();
+        GoCdAuth auth;
+        if (cfg.usesDirectPat()) {
+            String token = extractBearerToken(headers.getFirst("Authorization"));
+            if (token == null || headers.get("Authorization").size() != 1
+                    || headers.containsKey(HEADER_GOCD_TOKEN) || headers.containsKey(HEADER_MCP_TOKEN)
+                    || !token.matches("[!-~]+") || token.contains(",")) {
+                rejectPat(exchange, 401);
+                return;
+            }
+            try {
+                auth = GoCdAuth.bearer(token).verify(current.api);
+            } catch (GoCdApiException e) {
+                int status = e.getStatusCode();
+                rejectPat(exchange, status == 401 || status == 403 ? status : 503);
+                return;
+            }
+        } else if (!isAuthorizedForMcp(headers, cfg)) {
             exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"gocd-mcp\"");
             sendJson(exchange, 401, McpProtocol.COMPACT_GSON.toJson(
                     McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, cfg.isMissingRequiredAuthToken()
-                            ? "Unauthorized: mcp_auth_token must be configured in the plugin settings when gocd_api_token is set."
+                            ? "Unauthorized: mcp_auth_token must be configured in the plugin settings for non-loopback binds or a stored GoCD PAT."
                             : "Unauthorized: valid MCP Bearer token required.")
             ));
             exchange.close();
             return;
+        } else {
+            auth = resolveGoCdAuth(headers, cfg);
         }
 
         switch (method) {
-            case "POST" -> handleMcpPost(exchange, cfg);
-            case "GET" -> handleMcpSseGet(exchange);
-            case "DELETE" -> handleMcpDelete(exchange);
+            case "POST" -> handleMcpPost(exchange, current, auth);
+            case "GET" -> handleMcpSseGet(exchange, current, auth);
+            case "DELETE" -> handleMcpDelete(exchange, current.sessions, auth.getLogin());
             default -> {
                 exchange.getResponseHeaders().set("Allow", "GET, POST, DELETE, OPTIONS");
                 sendJson(exchange, 405, "{\"error\":\"Method Not Allowed\"}");
@@ -263,7 +299,19 @@ public final class McpHttpServer implements McpRuntime {
         }
     }
 
-    private void handleMcpPost(HttpExchange exchange, PluginSettings cfg) throws IOException {
+    private static void rejectPat(HttpExchange exchange, int status) throws IOException {
+        if (status == 401) exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"gocd-mcp\"");
+        try {
+            sendJson(exchange, status, status == 503
+                    ? "{\"error\":\"GoCD authentication unavailable\"}"
+                    : "{\"error\":\"An active GoCD Bearer PAT is required\"}");
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private void handleMcpPost(HttpExchange exchange, RuntimeState current, GoCdAuth goCdAuth) throws IOException {
+        PluginSettings cfg = current.settings;
         try {
             byte[] bodyBytes;
             try {
@@ -300,7 +348,7 @@ public final class McpHttpServer implements McpRuntime {
 
             McpSessionManager.McpSession session = null;
             if (requestedSessionId != null && !requestedSessionId.isBlank()) {
-                session = sessionManager.getSession(requestedSessionId);
+                session = current.sessions.getSession(requestedSessionId, goCdAuth.getLogin());
                 if (session == null && !isInitializeRequest) {
                     sendJson(exchange, 404, McpProtocol.COMPACT_GSON.toJson(
                             McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, "Unknown or expired MCP session. Re-initialize.")
@@ -309,19 +357,18 @@ public final class McpHttpServer implements McpRuntime {
                 }
             }
 
-            GoCdAuth goCdAuth = resolveGoCdAuth(exchange.getRequestHeaders(), cfg);
             ToolDefinition.RequestContext ctx = new ToolDefinition.RequestContext(
-                    this.apiClient,
+                    current.api,
                     goCdAuth,
                     cfg,
-                    this.serverInfo,
+                    current.info,
                     this.eventStore,
                     this.pluginId,
                     this.pluginVersion
             );
 
             if (parsed.isJsonObject()) {
-                McpJsonRpcHandler.DispatchOutcome outcome = rpcHandler.handleMessage(parsed.getAsJsonObject(), session, ctx);
+                McpJsonRpcHandler.DispatchOutcome outcome = current.handler.handleMessage(parsed.getAsJsonObject(), session, ctx);
                 attachSessionHeaders(exchange.getResponseHeaders(), outcome.session);
                 if (outcome.response == null) {
                     exchange.sendResponseHeaders(202, -1);
@@ -346,7 +393,7 @@ public final class McpHttpServer implements McpRuntime {
                         responses.add(McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, "Batch element must be a JSON object."));
                         continue;
                     }
-                    McpJsonRpcHandler.DispatchOutcome outcome = rpcHandler.handleMessage(item.getAsJsonObject(), currentSession, ctx);
+                    McpJsonRpcHandler.DispatchOutcome outcome = current.handler.handleMessage(item.getAsJsonObject(), currentSession, ctx);
                     if (outcome.session != null) {
                         currentSession = outcome.session;
                     }
@@ -371,7 +418,7 @@ public final class McpHttpServer implements McpRuntime {
         }
     }
 
-    private void handleMcpSseGet(HttpExchange exchange) throws IOException {
+    private void handleMcpSseGet(HttpExchange exchange, RuntimeState current, GoCdAuth auth) throws IOException {
         String accept = exchange.getRequestHeaders().getFirst("Accept");
         if (accept == null || !accept.toLowerCase().contains("text/event-stream")) {
             sendJson(exchange, 406, "{\"error\":\"Accept header must include text/event-stream\"}");
@@ -380,9 +427,15 @@ public final class McpHttpServer implements McpRuntime {
         }
 
         String sessionId = exchange.getRequestHeaders().getFirst(HEADER_MCP_SESSION_ID);
-        McpSessionManager.McpSession session = sessionManager.getSession(sessionId);
+        McpSessionManager.McpSession session = current.sessions.getSession(sessionId, auth.getLogin());
         if (session == null) {
             sendJson(exchange, 400, "{\"error\":\"Valid Mcp-Session-Id header is required for SSE stream\"}");
+            exchange.close();
+            return;
+        }
+
+        if (!auth.hasToken()) {
+            sendJson(exchange, 403, "{\"error\":\"A GoCD PAT is required for event streams\"}");
             exchange.close();
             return;
         }
@@ -401,9 +454,24 @@ public final class McpHttpServer implements McpRuntime {
             if (!channel.write(": connected\n\n")) {
                 return;
             }
+            long lastCheck = System.nanoTime();
             while (channel.isOpen() && isRunning() && !Thread.currentThread().isInterrupted()) {
                 try {
                     Thread.sleep(500);
+                    if (!channel.isOpen()) break;
+                    Map<String, Set<String>> batch = channel.drainUpdates();
+                    if (current.settings.usesDirectPat()
+                            && (!batch.isEmpty()
+                                || System.nanoTime() - lastCheck >= TimeUnit.SECONDS.toNanos(SSE_KEEPALIVE_SECONDS))) {
+                        if (!auth.getLogin().equals(current.api.currentLogin(auth))) break;
+                        lastCheck = System.nanoTime();
+                    }
+                    for (var update : batch.entrySet()) {
+                        sendVisibleUpdate(channel, session, current.api, auth, update.getKey(), update.getValue());
+                    }
+                } catch (GoCdApiException e) {
+                    // Never deliver an unchecked update. Reconnect to retry with fresh credentials.
+                    break;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
@@ -415,14 +483,22 @@ public final class McpHttpServer implements McpRuntime {
         }
     }
 
-    private void handleMcpDelete(HttpExchange exchange) throws IOException {
+    private static void sendVisibleUpdate(McpSessionManager.SseChannel channel, McpSessionManager.McpSession session,
+                                          GoCdApiClient api, GoCdAuth auth, String uri, Set<String> changed)
+            throws GoCdApiException {
+        if (changed.isEmpty() || !channel.isOpen() || !session.isSubscribed(uri)) return;
+        Set<String> visible = EventAccess.visible(api, auth, McpJsonRpcHandler.URI_EVENTS_STAGES.equals(uri));
+        if (!Collections.disjoint(changed, visible) && session.isSubscribed(uri)) channel.sendUpdate(uri);
+    }
+
+    private void handleMcpDelete(HttpExchange exchange, McpSessionManager sessionManager, String owner) throws IOException {
         try {
             String sessionId = exchange.getRequestHeaders().getFirst(HEADER_MCP_SESSION_ID);
             if (sessionId == null || sessionId.isBlank()) {
                 sendJson(exchange, 400, "{\"error\":\"Missing Mcp-Session-Id header\"}");
                 return;
             }
-            boolean removed = sessionManager.removeSession(sessionId);
+            boolean removed = sessionManager.removeSession(sessionId, owner);
             if (!removed) {
                 sendJson(exchange, 404, "{\"error\":\"Session not found\"}");
                 return;
@@ -434,6 +510,7 @@ public final class McpHttpServer implements McpRuntime {
     }
 
     static boolean isAuthorizedForMcp(Headers headers, PluginSettings cfg) {
+        if (cfg.usesDirectPat() || cfg.hasInvalidAuthMode()) return false;
         String expected = cfg.getMcpAuthToken();
         if (expected == null) {
             // Never lend the stored GoCD PAT to unauthenticated callers.

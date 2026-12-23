@@ -75,7 +75,7 @@ class GoCdMcpPluginTest {
         JsonArray valErrors = JsonParser.parseString(valResp.responseBody()).getAsJsonArray();
         assertEquals(3, valErrors.size());
 
-        // Settings changed to non-loopback without auth token -> emits GoCD health warning
+        // Settings changed to non-loopback without auth token -> emits GoCD health error
         String nonLoopbackSettings = GSON.toJson(Map.of(
                 PluginSettings.KEY_ENABLED, "true",
                 PluginSettings.KEY_BIND_HOST, "0.0.0.0",
@@ -85,8 +85,8 @@ class GoCdMcpPluginTest {
         GoPluginApiResponse changedResp = plugin.handle(req(GoCdMcpPlugin.REQUEST_PLUGIN_SETTINGS_CHANGED, nonLoopbackSettings));
         assertEquals(200, changedResp.responseCode());
         assertNotNull(accessor.lastHealthMessagesJson);
-        assertTrue(accessor.lastHealthMessagesJson.contains("\"type\":\"warning\""));
-        assertTrue(accessor.lastHealthMessagesJson.contains("without an MCP Auth Token"));
+        assertTrue(accessor.lastHealthMessagesJson.contains("\"type\":\"error\""));
+        assertTrue(accessor.lastHealthMessagesJson.contains("MCP Auth Token"));
 
         // Bind error reports GoCD health error
         runtime.failOnApply = new IOException("Address already in use");
