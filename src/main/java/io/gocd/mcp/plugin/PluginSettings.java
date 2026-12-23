@@ -3,9 +3,12 @@ package io.gocd.mcp.plugin;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Immutable configuration settings for the GoCD MCP Server plugin, backed by GoCD's
@@ -23,6 +26,7 @@ public final class PluginSettings {
     public static final String KEY_READ_ONLY = "read_only";
     public static final String KEY_MAX_EVENT_HISTORY = "max_event_history";
     public static final String KEY_REQUEST_TIMEOUT_SECONDS = "request_timeout_seconds";
+    public static final String KEY_ALLOWED_ORIGINS = "allowed_origins";
 
     public static final boolean DEFAULT_ENABLED = true;
     public static final String DEFAULT_BIND_HOST = "127.0.0.1";
@@ -30,7 +34,7 @@ public final class PluginSettings {
     public static final String DEFAULT_ENDPOINT_PATH = "/mcp";
     public static final String DEFAULT_GOCD_SERVER_URL = "http://127.0.0.1:8153/go";
     public static final boolean DEFAULT_ALLOW_TOKEN_PASSTHROUGH = true;
-    public static final boolean DEFAULT_READ_ONLY = false;
+    public static final boolean DEFAULT_READ_ONLY = true;
     public static final int DEFAULT_MAX_EVENT_HISTORY = 200;
     public static final int DEFAULT_REQUEST_TIMEOUT_SECONDS = 30;
 
@@ -45,6 +49,7 @@ public final class PluginSettings {
     private final boolean readOnly;
     private final int maxEventHistory;
     private final int requestTimeoutSeconds;
+    private final Set<String> allowedOrigins;
 
     public PluginSettings(
             boolean enabled,
@@ -57,7 +62,8 @@ public final class PluginSettings {
             boolean allowTokenPassthrough,
             boolean readOnly,
             int maxEventHistory,
-            int requestTimeoutSeconds
+            int requestTimeoutSeconds,
+            Set<String> allowedOrigins
     ) {
         this.enabled = enabled;
         this.bindHost = bindHost;
@@ -70,6 +76,7 @@ public final class PluginSettings {
         this.readOnly = readOnly;
         this.maxEventHistory = maxEventHistory;
         this.requestTimeoutSeconds = requestTimeoutSeconds;
+        this.allowedOrigins = Set.copyOf(allowedOrigins);
     }
 
     public static PluginSettings defaults() {
@@ -84,7 +91,8 @@ public final class PluginSettings {
                 DEFAULT_ALLOW_TOKEN_PASSTHROUGH,
                 DEFAULT_READ_ONLY,
                 DEFAULT_MAX_EVENT_HISTORY,
-                DEFAULT_REQUEST_TIMEOUT_SECONDS
+                DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                Set.of()
         );
     }
 
@@ -115,7 +123,8 @@ public final class PluginSettings {
                 allowPassthrough,
                 readOnly,
                 maxEvents,
-                timeoutSec
+                timeoutSec,
+                parseOrigins(raw.get(KEY_ALLOWED_ORIGINS))
         );
     }
 
@@ -132,9 +141,10 @@ public final class PluginSettings {
         config.put(KEY_GOCD_SERVER_URL, field("GoCD Server URL Override", "", false, false, 5));
         config.put(KEY_GOCD_API_TOKEN, field("Default GoCD Personal Access Token", "", false, true, 6));
         config.put(KEY_ALLOW_TOKEN_PASSTHROUGH, field("Allow Token Passthrough", "true", false, false, 7));
-        config.put(KEY_READ_ONLY, field("Read-Only Mode", "false", false, false, 8));
+        config.put(KEY_READ_ONLY, field("Read-Only Mode", String.valueOf(DEFAULT_READ_ONLY), false, false, 8));
         config.put(KEY_MAX_EVENT_HISTORY, field("Max Buffered Notification Events", String.valueOf(DEFAULT_MAX_EVENT_HISTORY), false, false, 9));
         config.put(KEY_REQUEST_TIMEOUT_SECONDS, field("GoCD API Request Timeout (seconds)", String.valueOf(DEFAULT_REQUEST_TIMEOUT_SECONDS), false, false, 10));
+        config.put(KEY_ALLOWED_ORIGINS, field("Allowed Browser Origins", "", false, false, 11));
         return config;
     }
 
@@ -178,6 +188,10 @@ public final class PluginSettings {
             errors.add(error(KEY_ENDPOINT_PATH, "Endpoint path is required (e.g., /mcp)."));
         } else if (!endpointPath.trim().startsWith("/") || endpointPath.contains(" ")) {
             errors.add(error(KEY_ENDPOINT_PATH, "Endpoint path must start with '/' and contain no spaces."));
+        }
+
+        if (emptyToNull(values.get(KEY_GOCD_API_TOKEN)) != null && emptyToNull(values.get(KEY_MCP_AUTH_TOKEN)) == null) {
+            errors.add(error(KEY_MCP_AUTH_TOKEN, "Required when a default GoCD Personal Access Token is configured."));
         }
 
         String gocdUrl = values.get(KEY_GOCD_SERVER_URL);
@@ -224,6 +238,14 @@ public final class PluginSettings {
                 }
             } catch (NumberFormatException e) {
                 errors.add(error(KEY_REQUEST_TIMEOUT_SECONDS, "Must be a valid integer."));
+            }
+        }
+
+        for (String origin : parseOrigins(values.get(KEY_ALLOWED_ORIGINS))) {
+            if (!isValidOrigin(origin)) {
+                errors.add(error(KEY_ALLOWED_ORIGINS,
+                        "Must be a comma-separated list of exact origins (e.g., https://app.example.com); wildcards and paths are not allowed."));
+                break;
             }
         }
 
@@ -292,6 +314,19 @@ public final class PluginSettings {
         return requestTimeoutSeconds;
     }
 
+    /**
+     * True when a stored GoCD PAT would be usable by anyone who can reach the endpoint.
+     * The HTTP server rejects all MCP requests in this state.
+     */
+    public boolean isMissingRequiredAuthToken() {
+        return gocdApiToken != null && mcpAuthToken == null;
+    }
+
+    /** Whether a browser {@code Origin} header value is explicitly allowed. */
+    public boolean isOriginAllowed(String origin) {
+        return origin != null && allowedOrigins.contains(normalizeOrigin(origin));
+    }
+
     public boolean requiresServerRestartComparedTo(PluginSettings other) {
         if (other == null) {
             return true;
@@ -319,6 +354,37 @@ public final class PluginSettings {
         err.put("key", key);
         err.put("message", message);
         return err;
+    }
+
+    private static Set<String> parseOrigins(String value) {
+        Set<String> origins = new LinkedHashSet<>();
+        if (value != null) {
+            for (String part : value.split(",")) {
+                if (!part.isBlank()) {
+                    origins.add(normalizeOrigin(part));
+                }
+            }
+        }
+        return origins;
+    }
+
+    private static String normalizeOrigin(String origin) {
+        String o = origin.trim().toLowerCase(Locale.ROOT);
+        return o.endsWith("/") ? o.substring(0, o.length() - 1) : o;
+    }
+
+    private static boolean isValidOrigin(String origin) {
+        try {
+            URI uri = URI.create(origin);
+            return ("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    && uri.getHost() != null
+                    && uri.getUserInfo() == null
+                    && uri.getRawPath().isEmpty()
+                    && uri.getQuery() == null
+                    && uri.getFragment() == null;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static boolean isBooleanLiteral(String v) {

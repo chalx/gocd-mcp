@@ -23,7 +23,8 @@ class PluginSettingsTest {
         assertNull(settings.getGocdServerUrl());
         assertNull(settings.getGocdApiToken());
         assertTrue(settings.isAllowTokenPassthrough());
-        assertFalse(settings.isReadOnly());
+        assertTrue(settings.isReadOnly());
+        assertFalse(settings.isOriginAllowed("http://127.0.0.1:8155"));
         assertEquals(200, settings.getMaxEventHistory());
         assertEquals(30, settings.getRequestTimeoutSeconds());
         assertTrue(settings.isLoopbackBind());
@@ -76,6 +77,45 @@ class PluginSettingsTest {
 
         List<Map<String, String>> errors = PluginSettings.validate(invalid);
         assertEquals(7, errors.size());
+    }
+
+    @Test
+    void storedPatRequiresMcpAuthToken() {
+        Map<String, String> values = new LinkedHashMap<>(Map.of(
+                PluginSettings.KEY_BIND_HOST, "127.0.0.1",
+                PluginSettings.KEY_BIND_PORT, "8155",
+                PluginSettings.KEY_ENDPOINT_PATH, "/mcp",
+                PluginSettings.KEY_GOCD_API_TOKEN, "pat-123"
+        ));
+        List<Map<String, String>> errors = PluginSettings.validate(values);
+        assertEquals(1, errors.size());
+        assertEquals(PluginSettings.KEY_MCP_AUTH_TOKEN, errors.get(0).get("key"));
+        assertTrue(PluginSettings.fromMap(values).isMissingRequiredAuthToken());
+
+        values.put(PluginSettings.KEY_MCP_AUTH_TOKEN, "secret");
+        assertTrue(PluginSettings.validate(values).isEmpty());
+        assertFalse(PluginSettings.fromMap(values).isMissingRequiredAuthToken());
+    }
+
+    @Test
+    void allowedOriginsAreExactAndValidated() {
+        Map<String, String> values = new LinkedHashMap<>(Map.of(
+                PluginSettings.KEY_BIND_HOST, "127.0.0.1",
+                PluginSettings.KEY_BIND_PORT, "8155",
+                PluginSettings.KEY_ENDPOINT_PATH, "/mcp",
+                PluginSettings.KEY_ALLOWED_ORIGINS, "https://App.example.com/, http://localhost:3000"
+        ));
+        assertTrue(PluginSettings.validate(values).isEmpty());
+        PluginSettings settings = PluginSettings.fromMap(values);
+        assertTrue(settings.isOriginAllowed("https://app.example.com"));
+        assertTrue(settings.isOriginAllowed("http://localhost:3000"));
+        assertFalse(settings.isOriginAllowed("http://localhost:3001"));
+        assertFalse(settings.isOriginAllowed("null"));
+
+        for (String bad : List.of("*", "null", "app.example.com", "https://app.example.com/path", "mailto:a@b.c")) {
+            values.put(PluginSettings.KEY_ALLOWED_ORIGINS, bad);
+            assertEquals(1, PluginSettings.validate(values).size(), bad);
+        }
     }
 
     @Test

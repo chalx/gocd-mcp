@@ -81,17 +81,22 @@ Follow the [GoCD Plugin User Guide](https://docs.gocd.org/current/extension_poin
 | `bind_host` | `127.0.0.1` | No | Interface to bind (`127.0.0.1` for local/proxy, `0.0.0.0` for remote). Emits a GoCD Server Health warning if non-loopback without `mcp_auth_token`. |
 | `bind_port` | `8155` | No | TCP port for MCP Streamable HTTP + `/health`. |
 | `endpoint_path` | `/mcp` | No | HTTP path for MCP Streamable HTTP (`POST`/`GET`/`DELETE`). |
-| `mcp_auth_token` | *(empty)* | **Yes** | Optional Bearer secret required on `/mcp` (`Authorization: Bearer <token>` or `X-MCP-Token`). |
+| `mcp_auth_token` | *(empty)* | **Yes** | Bearer secret required on `/mcp` (`Authorization: Bearer <token>` or `X-MCP-Token`). Mandatory when `gocd_api_token` is set: without it, every MCP request is rejected with `401`. |
 | `gocd_server_url` | *(auto)* | No | Optional GoCD base URL override (e.g. `http://127.0.0.1:8153/go`). Defaults to GoCD `server-info` `site_url` / `secure_site_url` or `http://127.0.0.1:8153/go`. |
 | `gocd_api_token` | *(empty)* | **Yes** | Default GoCD Personal Access Token (PAT) used for GoCD REST API requests. |
 | `allow_token_passthrough` | `true` | No | Allow per-request GoCD PAT override via `X-GoCD-Token` (or `Authorization: Bearer` when `mcp_auth_token` is unset). |
-| `read_only` | `false` | No | When `true`, hides and blocks all mutating tools (`schedule`, `pause`, `unpause`, `unlock`, `run_stage`, `cancel_stage`, `rerun`, `update_agent`, `trigger_config_repo_update`). |
+| `read_only` | `true` | No | Set to `false` to enable write operations. When `true`, hides and blocks all mutating tools (`schedule`, `pause`, `unpause`, `unlock`, `run_stage`, `cancel_stage`, `rerun`, `update_agent`, `trigger_config_repo_update`). |
 | `max_event_history` | `200` | No | Ring buffer capacity per notification stream (`10`–`10000`). |
 | `request_timeout_seconds` | `30` | No | Timeout for GoCD REST API requests (`5`–`300`). |
+| `allowed_origins` | *(empty)* | No | Comma-separated browser origins allowed to call `/mcp` (e.g. `https://app.example.com`). Requests with any other `Origin` header get `403`. Clients that send no `Origin` header, such as CLIs, are unaffected. |
+
+### Security Model
+
+GoCD does not sandbox plugins: this plugin runs inside the GoCD Server JVM with the server's privileges and opens its own port. Install it only if you trust the code, and prefer a GoCD PAT from a user with minimal permissions.
 
 ### Authentication Precedence
 
-1. **MCP Endpoint Access**: If `mcp_auth_token` is set, every `/mcp` call must supply it via `Authorization: Bearer <mcp_auth_token>` or `X-MCP-Token: <mcp_auth_token>`.
+1. **MCP Endpoint Access**: If `mcp_auth_token` is set, every `/mcp` call must supply it via `Authorization: Bearer <mcp_auth_token>` or `X-MCP-Token: <mcp_auth_token>`. If `gocd_api_token` is set but `mcp_auth_token` is not, all calls are rejected.
 2. **GoCD API Token Resolution** (when calling GoCD REST endpoints):
    - `X-GoCD-Token` request header (if `allow_token_passthrough=true`)
    - `Authorization: Bearer <token>` request header (if `allow_token_passthrough=true` AND `mcp_auth_token` is not set)
@@ -209,12 +214,14 @@ Recommended GoCD Plugin Settings when running behind Nginx:
 ```bash
 # 1. Initialize MCP session
 curl -i -X POST http://127.0.0.1:8155/mcp \
+  -H 'Authorization: Bearer YOUR_MCP_AUTH_TOKEN' \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"curl","version":"1.0"}}}'
 
 # 2. List tools (use Mcp-Session-Id from step 1)
 curl -X POST http://127.0.0.1:8155/mcp \
+  -H 'Authorization: Bearer YOUR_MCP_AUTH_TOKEN' \
   -H 'Content-Type: application/json' \
   -H 'Mcp-Session-Id: <SESSION_ID>' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'

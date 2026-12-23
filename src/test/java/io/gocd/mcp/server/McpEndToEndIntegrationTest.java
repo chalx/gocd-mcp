@@ -349,6 +349,58 @@ class McpEndToEndIntegrationTest {
         assertEquals(404, afterDelete.statusCode());
     }
 
+    @Test
+    void rejectsUnknownBrowserOriginsAndUnauthenticatedUseOfStoredPat() throws Exception {
+        String allowed = "https://app.example.com";
+        Map<String, String> settings = new LinkedHashMap<>();
+        settings.put(PluginSettings.KEY_BIND_PORT, "0");
+        settings.put(PluginSettings.KEY_MCP_AUTH_TOKEN, MCP_SECRET);
+        settings.put(PluginSettings.KEY_GOCD_API_TOKEN, DEFAULT_PAT);
+        settings.put(PluginSettings.KEY_ALLOWED_ORIGINS, allowed);
+        changeSettings(settings);
+
+        for (String method : new String[]{"POST", "OPTIONS"}) {
+            HttpResponse<String> evil = sendFromOrigin(method, "https://evil.example");
+            assertEquals(403, evil.statusCode());
+            assertTrue(evil.headers().firstValue("Access-Control-Allow-Origin").isEmpty());
+        }
+        assertEquals(204, sendFromOrigin("OPTIONS", allowed).statusCode());
+        HttpResponse<String> ok = sendFromOrigin("POST", allowed);
+        assertEquals(200, ok.statusCode());
+        assertEquals(allowed, ok.headers().firstValue("Access-Control-Allow-Origin").orElseThrow());
+
+        // Stored PAT without an MCP token: fail closed even for clients that send no Origin
+        settings.remove(PluginSettings.KEY_MCP_AUTH_TOKEN);
+        changeSettings(settings);
+        HttpResponse<String> rejected = postMcp(null, null, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+        assertEquals(401, rejected.statusCode());
+        assertTrue(rejected.body().contains("mcp_auth_token"));
+
+        // No stored PAT: callers may still bring their own GoCD token
+        settings.remove(PluginSettings.KEY_GOCD_API_TOKEN);
+        changeSettings(settings);
+        assertEquals(200, postMcp(null, "user-pat", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}").statusCode());
+    }
+
+    private void changeSettings(Map<String, String> settings) throws Exception {
+        DefaultGoPluginApiRequest request = new DefaultGoPluginApiRequest(
+                "notification", "4.0", GoCdMcpPlugin.REQUEST_PLUGIN_SETTINGS_CHANGED
+        );
+        request.setRequestBody(GSON.toJson(settings));
+        assertEquals(200, plugin.handle(request).responseCode());
+    }
+
+    private HttpResponse<String> sendFromOrigin(String method, String origin) throws Exception {
+        return httpClient.send(
+                HttpRequest.newBuilder(URI.create(mcpBaseUrl))
+                        .header("Origin", origin)
+                        .header("Authorization", "Bearer " + MCP_SECRET)
+                        .method(method, HttpRequest.BodyPublishers.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+    }
+
     private HttpResponse<String> postMcp(String sessionId, String goCdToken, String body) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(mcpBaseUrl))
                 .header("Content-Type", "application/json")
