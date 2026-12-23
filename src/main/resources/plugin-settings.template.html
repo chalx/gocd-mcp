@@ -26,7 +26,16 @@
 </div>
 
 <div class="form_item_block">
-    <label for="mcp-auth-token">MCP Endpoint Auth Token (Bearer secret, required when a default GoCD PAT is set):</label>
+    <label for="mcp-auth-mode">Authentication Mode:</label>
+    <select id="mcp-auth-mode" ng-model="auth_mode">
+        <option value="default">Default (MCP secret and optional GoCD PAT passthrough)</option>
+        <option value="gocd_pat">Individual GoCD PAT (clear both stored tokens)</option>
+    </select>
+    <span class="form_error" ng-show="GOINPUTNAME[auth_mode].$error.server">{{ GOINPUTNAME[auth_mode].$error.server }}</span>
+</div>
+
+<div class="form_item_block">
+    <label for="mcp-auth-token">MCP Endpoint Auth Token (Bearer secret, default mode only):</label>
     <input id="mcp-auth-token" type="password" ng-model="mcp_auth_token" autocomplete="off"/>
     <span class="form_error" ng-show="GOINPUTNAME[mcp_auth_token].$error.server">{{ GOINPUTNAME[mcp_auth_token].$error.server }}</span>
 </div>

@@ -163,16 +163,14 @@ public class GoCdMcpPlugin implements GoPlugin {
 
         try {
             runtime.applyConfiguration(settings, serverInfo);
-            if (settings.isEnabled() && settings.isMissingRequiredAuthToken()) {
+            if (settings.isEnabled() && settings.hasInvalidAuthMode()) {
                 healthMessages.add(GoCdAccessorBridge.HealthMessage.error(
-                        "GoCD MCP Server is rejecting all MCP requests: a default GoCD Personal Access Token is configured"
-                                + " without an MCP Auth Token. Set the MCP Auth Token in the plugin settings."
+                        "Invalid MCP authentication settings. Choose default or gocd_pat and clear both stored tokens for gocd_pat."
                 ));
-            } else if (settings.isEnabled() && !settings.isLoopbackBind() && settings.getMcpAuthToken() == null) {
-                healthMessages.add(GoCdAccessorBridge.HealthMessage.warning(
-                        "GoCD MCP Server is listening on non-loopback host "
-                                + settings.getBindHost() + ":" + settings.getBindPort()
-                                + " without an MCP Auth Token configured."
+            } else if (settings.isEnabled() && settings.isMissingRequiredAuthToken()) {
+                healthMessages.add(GoCdAccessorBridge.HealthMessage.error(
+                        "GoCD MCP Server cannot accept requests. An MCP Auth Token is missing. "
+                                + "Set one for non-loopback binds or when a default GoCD PAT is configured."
                 ));
             }
         } catch (Exception e) {

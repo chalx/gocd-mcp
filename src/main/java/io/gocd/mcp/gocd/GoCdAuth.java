@@ -7,8 +7,14 @@ public final class GoCdAuth {
     private static final GoCdAuth ANONYMOUS = new GoCdAuth(null);
 
     private final String bearerToken;
+    private final String login;
 
     private GoCdAuth(String bearerToken) {
+        this(bearerToken, null);
+    }
+
+    private GoCdAuth(String bearerToken, String login) {
+        this.login = login;
         this.bearerToken = (bearerToken == null || bearerToken.isBlank()) ? null : bearerToken.trim();
     }
 
@@ -18,6 +24,14 @@ public final class GoCdAuth {
 
     public static GoCdAuth bearer(String token) {
         return (token == null || token.isBlank()) ? ANONYMOUS : new GoCdAuth(token);
+    }
+
+    public GoCdAuth verify(GoCdApiClient api) throws GoCdApiException {
+        return new GoCdAuth(bearerToken, api.currentLogin(this));
+    }
+
+    public String getLogin() {
+        return login;
     }
 
     public String getBearerToken() {

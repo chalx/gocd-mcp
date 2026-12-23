@@ -64,13 +64,13 @@ public final class McpJsonRpcHandler {
 
         try {
             return switch (method) {
-                case "initialize" -> handleInitialize(id, params);
+                case "initialize" -> handleInitialize(id, params, ctx.auth.getLogin());
                 case "ping" -> DispatchOutcome.reply(McpProtocol.successResponse(id, new JsonObject()), session);
                 case "tools/list" -> DispatchOutcome.reply(handleToolsList(id, ctx), session);
                 case "tools/call" -> DispatchOutcome.reply(handleToolsCall(id, params, ctx), session);
                 case "resources/list" -> DispatchOutcome.reply(handleResourcesList(id), session);
                 case "resources/read" -> DispatchOutcome.reply(handleResourcesRead(id, params, ctx), session);
-                case "resources/subscribe" -> DispatchOutcome.reply(handleResourcesSubscribe(id, params, session), session);
+                case "resources/subscribe" -> DispatchOutcome.reply(handleResourcesSubscribe(id, params, session, ctx), session);
                 case "resources/unsubscribe" -> DispatchOutcome.reply(handleResourcesUnsubscribe(id, params, session), session);
                 case "prompts/list" -> DispatchOutcome.reply(handlePromptsList(id), session);
                 case "prompts/get" -> DispatchOutcome.reply(handlePromptsGet(id, params), session);
@@ -93,12 +93,12 @@ public final class McpJsonRpcHandler {
         }
     }
 
-    private DispatchOutcome handleInitialize(JsonElement id, JsonObject params) {
+    private DispatchOutcome handleInitialize(JsonElement id, JsonObject params, String owner) {
         String requestedVersion = params.has("protocolVersion") && params.get("protocolVersion").isJsonPrimitive()
                 ? params.get("protocolVersion").getAsString()
                 : null;
         String negotiatedVersion = McpProtocol.negotiateVersion(requestedVersion);
-        McpSessionManager.McpSession newSession = sessionManager.createSession(negotiatedVersion);
+        McpSessionManager.McpSession newSession = sessionManager.createSession(negotiatedVersion, owner);
 
         JsonObject result = new JsonObject();
         result.addProperty("protocolVersion", negotiatedVersion);
@@ -185,7 +185,7 @@ public final class McpJsonRpcHandler {
         resources.add(resourceDescriptor(
                 URI_SERVER_INFO,
                 "GoCD Server Info",
-                "GoCD server metadata, plugin configuration status, and buffered notification counters.",
+                "GoCD server metadata and plugin configuration status.",
                 "application/json"
         ));
         resources.add(resourceDescriptor(
@@ -226,8 +226,6 @@ public final class McpJsonRpcHandler {
                 obj.addProperty("plugin_version", ctx.pluginVersion);
                 obj.addProperty("read_only", ctx.settings.isReadOnly());
                 obj.addProperty("effective_gocd_url", ctx.settings.resolveEffectiveGoCdUrl(ctx.serverInfo));
-                obj.addProperty("buffered_stage_events", ctx.eventStore.stageEventCount());
-                obj.addProperty("buffered_agent_events", ctx.eventStore.agentEventCount());
                 if (ctx.serverInfo != null && ctx.serverInfo.getServerId() != null) {
                     obj.addProperty("server_id", ctx.serverInfo.getServerId());
                 }
@@ -236,7 +234,7 @@ public final class McpJsonRpcHandler {
             case URI_EVENTS_STAGES -> {
                 JsonObject obj = new JsonObject();
                 JsonArray arr = new JsonArray();
-                for (EventStore.RecordedEvent e : ctx.eventStore.getStageEvents(null, null, 100)) {
+                for (EventStore.RecordedEvent e : EventAccess.recent(ctx, EventStore.TYPE_STAGE_STATUS, null, null, 100)) {
                     arr.add(e.toJson(true));
                 }
                 obj.addProperty("count", arr.size());
@@ -246,7 +244,7 @@ public final class McpJsonRpcHandler {
             case URI_EVENTS_AGENTS -> {
                 JsonObject obj = new JsonObject();
                 JsonArray arr = new JsonArray();
-                for (EventStore.RecordedEvent e : ctx.eventStore.getAgentEvents(null, 100)) {
+                for (EventStore.RecordedEvent e : EventAccess.recent(ctx, EventStore.TYPE_AGENT_STATUS, null, null, 100)) {
                     arr.add(e.toJson(true));
                 }
                 obj.addProperty("count", arr.size());
@@ -277,7 +275,8 @@ public final class McpJsonRpcHandler {
         return McpProtocol.successResponse(id, result);
     }
 
-    private JsonObject handleResourcesSubscribe(JsonElement id, JsonObject params, McpSessionManager.McpSession session) {
+    private JsonObject handleResourcesSubscribe(JsonElement id, JsonObject params, McpSessionManager.McpSession session,
+                                                ToolDefinition.RequestContext ctx) throws GoCdApiException {
         if (session == null) {
             return McpProtocol.errorResponse(id, McpProtocol.ERROR_INVALID_REQUEST, "Active MCP session required for resources/subscribe.");
         }
@@ -287,6 +286,9 @@ public final class McpJsonRpcHandler {
         String uri = params.get("uri").getAsString();
         if (!isKnownResource(uri)) {
             return McpProtocol.errorResponse(id, McpProtocol.ERROR_INVALID_PARAMS, "Unknown resource URI: " + uri);
+        }
+        if (URI_EVENTS_STAGES.equals(uri) || URI_EVENTS_AGENTS.equals(uri)) {
+            EventAccess.visible(ctx.apiClient, ctx.auth, URI_EVENTS_STAGES.equals(uri));
         }
         session.subscribe(uri);
         return McpProtocol.successResponse(id, new JsonObject());

@@ -26,6 +26,9 @@ public final class PluginSettings {
     public static final String KEY_READ_ONLY = "read_only";
     public static final String KEY_MAX_EVENT_HISTORY = "max_event_history";
     public static final String KEY_REQUEST_TIMEOUT_SECONDS = "request_timeout_seconds";
+    public static final String KEY_AUTH_MODE = "auth_mode";
+    public static final String AUTH_DEFAULT = "default";
+    public static final String AUTH_GOCD_PAT = "gocd_pat";
     public static final String KEY_ALLOWED_ORIGINS = "allowed_origins";
 
     public static final boolean DEFAULT_ENABLED = true;
@@ -50,6 +53,7 @@ public final class PluginSettings {
     private final int maxEventHistory;
     private final int requestTimeoutSeconds;
     private final Set<String> allowedOrigins;
+    private final String authMode;
 
     public PluginSettings(
             boolean enabled,
@@ -63,7 +67,8 @@ public final class PluginSettings {
             boolean readOnly,
             int maxEventHistory,
             int requestTimeoutSeconds,
-            Set<String> allowedOrigins
+            Set<String> allowedOrigins,
+            String authMode
     ) {
         this.enabled = enabled;
         this.bindHost = bindHost;
@@ -77,6 +82,7 @@ public final class PluginSettings {
         this.maxEventHistory = maxEventHistory;
         this.requestTimeoutSeconds = requestTimeoutSeconds;
         this.allowedOrigins = Set.copyOf(allowedOrigins);
+        this.authMode = authMode;
     }
 
     public static PluginSettings defaults() {
@@ -92,7 +98,8 @@ public final class PluginSettings {
                 DEFAULT_READ_ONLY,
                 DEFAULT_MAX_EVENT_HISTORY,
                 DEFAULT_REQUEST_TIMEOUT_SECONDS,
-                Set.of()
+                Set.of(),
+                AUTH_DEFAULT
         );
     }
 
@@ -124,7 +131,8 @@ public final class PluginSettings {
                 readOnly,
                 maxEvents,
                 timeoutSec,
-                parseOrigins(raw.get(KEY_ALLOWED_ORIGINS))
+                parseOrigins(raw.get(KEY_ALLOWED_ORIGINS)),
+                blankOrDefault(raw.get(KEY_AUTH_MODE), AUTH_DEFAULT)
         );
     }
 
@@ -145,6 +153,7 @@ public final class PluginSettings {
         config.put(KEY_MAX_EVENT_HISTORY, field("Max Buffered Notification Events", String.valueOf(DEFAULT_MAX_EVENT_HISTORY), false, false, 9));
         config.put(KEY_REQUEST_TIMEOUT_SECONDS, field("GoCD API Request Timeout (seconds)", String.valueOf(DEFAULT_REQUEST_TIMEOUT_SECONDS), false, false, 10));
         config.put(KEY_ALLOWED_ORIGINS, field("Allowed Browser Origins", "", false, false, 11));
+        config.put(KEY_AUTH_MODE, field("Authentication Mode", AUTH_DEFAULT, false, false, 12));
         return config;
     }
 
@@ -190,8 +199,20 @@ public final class PluginSettings {
             errors.add(error(KEY_ENDPOINT_PATH, "Endpoint path must start with '/' and contain no spaces."));
         }
 
-        if (emptyToNull(values.get(KEY_GOCD_API_TOKEN)) != null && emptyToNull(values.get(KEY_MCP_AUTH_TOKEN)) == null) {
-            errors.add(error(KEY_MCP_AUTH_TOKEN, "Required when a default GoCD Personal Access Token is configured."));
+        boolean external = bindHost != null && !bindHost.isBlank() && !bindHost.contains(" ")
+                && !bindHost.contains("://") && !isLoopback(bindHost);
+        String mode = blankOrDefault(values.get(KEY_AUTH_MODE), AUTH_DEFAULT);
+        if (AUTH_GOCD_PAT.equals(mode)) {
+            for (String key : List.of(KEY_MCP_AUTH_TOKEN, KEY_GOCD_API_TOKEN)) {
+                if (emptyToNull(values.get(key)) != null) {
+                    errors.add(error(key, "Clear this secret when using direct GoCD PAT authentication."));
+                }
+            }
+        } else if (!AUTH_DEFAULT.equals(mode)) {
+            errors.add(error(KEY_AUTH_MODE, "Choose default or gocd_pat."));
+        } else if ((external || emptyToNull(values.get(KEY_GOCD_API_TOKEN)) != null)
+                && emptyToNull(values.get(KEY_MCP_AUTH_TOKEN)) == null) {
+            errors.add(error(KEY_MCP_AUTH_TOKEN, "Required for non-loopback binds or a default GoCD Personal Access Token."));
         }
 
         String gocdUrl = values.get(KEY_GOCD_SERVER_URL);
@@ -266,7 +287,11 @@ public final class PluginSettings {
     }
 
     public boolean isLoopbackBind() {
-        String h = bindHost == null ? "" : bindHost.trim().toLowerCase();
+        return isLoopback(bindHost);
+    }
+
+    private static boolean isLoopback(String bindHost) {
+        String h = bindHost == null ? "" : bindHost.trim().toLowerCase(Locale.ROOT);
         return h.equals("127.0.0.1") || h.equals("localhost") || h.equals("::1") || h.equals("[::1]");
     }
 
@@ -315,11 +340,27 @@ public final class PluginSettings {
     }
 
     /**
-     * True when a stored GoCD PAT would be usable by anyone who can reach the endpoint.
+     * True when the bind address or stored PAT requires a missing MCP secret.
      * The HTTP server rejects all MCP requests in this state.
      */
     public boolean isMissingRequiredAuthToken() {
-        return gocdApiToken != null && mcpAuthToken == null;
+        return !usesDirectPat() && (gocdApiToken != null || !isLoopbackBind()) && mcpAuthToken == null;
+    }
+
+    public boolean usesDirectPat() {
+        return AUTH_GOCD_PAT.equals(authMode);
+    }
+
+    public boolean hasInvalidAuthMode() {
+        return !AUTH_DEFAULT.equals(authMode) && !(usesDirectPat() && gocdApiToken == null && mcpAuthToken == null);
+    }
+
+    public boolean accessPolicyChanged(PluginSettings previous) {
+        return !Objects.equals(authMode, previous.authMode)
+                || !Objects.equals(mcpAuthToken, previous.mcpAuthToken)
+                || !Objects.equals(gocdApiToken, previous.gocdApiToken)
+                || allowTokenPassthrough != previous.allowTokenPassthrough
+                || !allowedOrigins.equals(previous.allowedOrigins);
     }
 
     /** Whether a browser {@code Origin} header value is explicitly allowed. */
