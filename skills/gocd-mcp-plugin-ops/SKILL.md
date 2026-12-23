@@ -11,7 +11,7 @@ Install, upgrade or troubleshoot the GoCD MCP Server plugin (JAR in plugins/exte
 ## Procedure
 1. Build: in the gocd-mcp repository run `./gradlew clean check jar`. The result `build/libs/gocd-mcp-plugin-<version>.jar` must contain `plugin.xml`, `plugin-icon.svg`, `plugin-settings.template.html`, the classes under `io/gocd/mcp` and `lib/gson-*.jar`.
 2. Install: copy the JAR into the external plugins directory (`<gocd-server>/plugins/external`; in Docker or Kubernetes `/godata/plugins/external`) and restart the GoCD server. Adding or replacing a JAR needs a restart; changing settings does not.
-3. Check the GoCD UI under Admin, Plugins: the plugin `io.gocd.mcp.plugin` is Valid and shows its icon. Then open Settings: `bind_host`, `bind_port` (8155), `endpoint_path` (/mcp), `mcp_auth_token`, `gocd_server_url`, `gocd_api_token`.
+3. Check the GoCD UI under Admin, Plugins: the plugin `io.gocd.mcp.plugin` is Valid and shows its icon. Then open Settings: `bind_host`, `bind_port` (8155), `endpoint_path` (/mcp), `mcp_auth_token`, `gocd_server_url`, `gocd_api_token`, `read_only` (default `true`), `allowed_origins`.
 4. When GoCD runs in Docker: `bind_host` must be `0.0.0.0` inside the container and the port must be published on the host loopback only (`ports: ["127.0.0.1:8155:8155"]`). Check from inside the container: `curl -i http://127.0.0.1:8155/health` must return 200 with JSON.
 5. Nginx: `location = /mcp` with `proxy_pass http://127.0.0.1:8155/mcp`, `proxy_http_version 1.1`, `proxy_buffering off`, `proxy_cache off`, `proxy_read_timeout 3600s`, `client_max_body_size 2m`; optionally `location = /mcp/health` restricted to the internal network.
 6. Smoke test through nginx: `POST https://<host>/mcp` with `Authorization: Bearer <token>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream` and a JSON-RPC `initialize` message. Expect 200 with a `Mcp-Session-Id` header; then send `tools/list` with that session header.
@@ -21,7 +21,8 @@ Install, upgrade or troubleshoot the GoCD MCP Server plugin (JAR in plugins/exte
 - `curl: (56) Recv failure: Connection reset by peer` from the host: docker-proxy accepts the connection but the container listens on 127.0.0.1 only. Fix: `bind_host` = `0.0.0.0`.
 - `Connection refused`: the plugin does not listen on that port (disabled, wrong port, invalid plugin).
 - `502 Bad Gateway` from nginx: nginx cannot reach the upstream (wrong host or port, port not published, different container network).
-- `401 Unauthorized` with `WWW-Authenticate: Bearer`: `mcp_auth_token` is missing or wrong. The plugin itself works.
+- `401 Unauthorized` with `WWW-Authenticate: Bearer`: `mcp_auth_token` is missing or wrong. It must also be configured in the plugin settings whenever `gocd_api_token` is set; otherwise every request is rejected. The plugin itself works.
+- `403 Forbidden` mentioning `allowed_origins`: a browser-based client sent an `Origin` header that is not listed in the `allowed_origins` setting.
 - `404 Unknown or expired MCP session`: the session expired or GoCD restarted. The client must send `initialize` again.
 - SSE with no events: `proxy_buffering on` or a timeout that is too short. Events arrive only on real stage or agent changes.
 - The icon does not appear without a restart: plugin information, including the icon, is loaded at GoCD start.

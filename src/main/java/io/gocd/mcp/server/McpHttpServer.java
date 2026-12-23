@@ -193,7 +193,7 @@ public final class McpHttpServer implements McpRuntime {
 
     private void handleHealthExchange(HttpExchange exchange) throws IOException {
         try {
-            addCorsHeaders(exchange.getResponseHeaders());
+            addCorsHeaders(exchange, this.settings);
             if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
                 exchange.sendResponseHeaders(204, -1);
                 return;
@@ -209,7 +209,7 @@ public final class McpHttpServer implements McpRuntime {
             status.addProperty("version", pluginVersion);
             status.addProperty("endpoint", cfg.getEndpointPath());
             status.addProperty("read_only", cfg.isReadOnly());
-            status.addProperty("auth_required", cfg.getMcpAuthToken() != null);
+            status.addProperty("auth_required", cfg.getMcpAuthToken() != null || cfg.isMissingRequiredAuthToken());
             status.addProperty("active_sessions", sessionManager.activeSessionCount());
             status.addProperty("buffered_stage_events", eventStore.stageEventCount());
             status.addProperty("buffered_agent_events", eventStore.agentEventCount());
@@ -221,7 +221,18 @@ public final class McpHttpServer implements McpRuntime {
 
     private void handleMcpExchange(HttpExchange exchange) throws IOException {
         String method = exchange.getRequestMethod().toUpperCase();
-        addCorsHeaders(exchange.getResponseHeaders());
+        PluginSettings cfg = this.settings;
+        addCorsHeaders(exchange, cfg);
+
+        // Only browsers send Origin. Rejecting unknown ones blocks cross-site and DNS-rebinding calls.
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        if (origin != null && !cfg.isOriginAllowed(origin)) {
+            sendJson(exchange, 403, McpProtocol.COMPACT_GSON.toJson(
+                    McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, "Forbidden: Origin is not in allowed_origins.")
+            ));
+            exchange.close();
+            return;
+        }
 
         if ("OPTIONS".equals(method)) {
             exchange.sendResponseHeaders(204, -1);
@@ -229,11 +240,12 @@ public final class McpHttpServer implements McpRuntime {
             return;
         }
 
-        PluginSettings cfg = this.settings;
         if (!isAuthorizedForMcp(exchange.getRequestHeaders(), cfg)) {
             exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"gocd-mcp\"");
             sendJson(exchange, 401, McpProtocol.COMPACT_GSON.toJson(
-                    McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, "Unauthorized: valid MCP Bearer token required.")
+                    McpProtocol.errorResponse(null, McpProtocol.ERROR_INVALID_REQUEST, cfg.isMissingRequiredAuthToken()
+                            ? "Unauthorized: mcp_auth_token must be configured in the plugin settings when gocd_api_token is set."
+                            : "Unauthorized: valid MCP Bearer token required.")
             ));
             exchange.close();
             return;
@@ -423,8 +435,9 @@ public final class McpHttpServer implements McpRuntime {
 
     static boolean isAuthorizedForMcp(Headers headers, PluginSettings cfg) {
         String expected = cfg.getMcpAuthToken();
-        if (expected == null || expected.isBlank()) {
-            return true;
+        if (expected == null) {
+            // Never lend the stored GoCD PAT to unauthenticated callers.
+            return !cfg.isMissingRequiredAuthToken();
         }
         String supplied = extractBearerToken(headers.getFirst("Authorization"));
         if (supplied == null) {
@@ -479,8 +492,14 @@ public final class McpHttpServer implements McpRuntime {
         }
     }
 
-    private static void addCorsHeaders(Headers headers) {
-        headers.set("Access-Control-Allow-Origin", "*");
+    private static void addCorsHeaders(HttpExchange exchange, PluginSettings cfg) {
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Vary", "Origin");
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        if (!cfg.isOriginAllowed(origin)) {
+            return;
+        }
+        headers.set("Access-Control-Allow-Origin", origin);
         headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         headers.set("Access-Control-Allow-Headers",
                 "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, X-GoCD-Token, X-MCP-Token");
